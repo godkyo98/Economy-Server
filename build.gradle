@@ -33,14 +33,14 @@ dependencies {
     // Fabric API. This is technically optional, but you probably want it anyway.
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 
-    implementation "eu.pb4:placeholder-api:3.2.0+26.3"
-    include "eu.pb4:placeholder-api:3.2.0+26.3"
+    implementation "eu.pb4:placeholder-api:3.3.0+26.4"
+    include "eu.pb4:placeholder-api:3.3.0+26.4"
 
-    def polymerVersion = "0.18.2+26.3" // Dùng phiên bản mới nhất từ tài liệu
+    def polymerVersion = "0.19.0+26.4-rc-1" // Dùng phiên bản mới nhất từ tài liệu
     implementation "eu.pb4:polymer-core:${polymerVersion}"
     include "eu.pb4:polymer-core:${polymerVersion}"
 
-    implementation include("eu.pb4:sgui:2.2.0+26.3")
+    implementation include("eu.pb4:sgui:2.3.0+26.4")
 
     implementation "eu.pb4:polymer-resource-pack:${polymerVersion}"
     include "eu.pb4:polymer-resource-pack:${polymerVersion}"
