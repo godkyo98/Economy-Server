@@ -2,90 +2,131 @@ package kyoeconomy.command;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
+import kyoeconomy.audit.KyoEconomyAuditLog;
 import kyoeconomy.config.KyoEconomyConfig;
 import kyoeconomy.config.ShopConfigManager;
 import kyoeconomy.data.KyoEconomyState;
-import kyoeconomy.data.KyoMarketState;
-import kyoeconomy.data.MarketItem;
+import kyoeconomy.data.KyoLeaderboardManager;
 import kyoeconomy.gui.KyoMarketGui;
+import kyoeconomy.gui.KyoShopAdminGui;
 import kyoeconomy.gui.KyoShopGui;
+import kyoeconomy.lang.KyoLang;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.minecraft.ChatFormatting;
-import net.minecraft.commands.CommandPermissionLevels; // Nếu báo đỏ, nhấn Alt + Enter để IntelliJ tự trỏ đúng package 26.4
+import net.minecraft.commands.CommandPermissionLevels;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.commands.arguments.StringArgument;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.item.ItemStack;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Collection;
-import java.util.UUID;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 
 public class KyoEconomyCommands {
 
+  private static final Set<String> REGISTERED_LITERALS = new HashSet<>();
+  private static final BigDecimal MAX_HAO_BD = BigDecimal.valueOf(Long.MAX_VALUE);
+  private static final BigDecimal HALF_HAO_BD = new BigDecimal("0.5");
+  private static final int MAX_INPUT_LENGTH = 64;
+  private static volatile CommandDispatcher<CommandSourceStack> activeDispatcher;
+
   public static void register() {
     CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
-      registerBal(dispatcher);
-      registerPay(dispatcher);
-      registerAdmin(dispatcher);
-      registerShop(dispatcher);
-      registerAh(dispatcher);
+      activeDispatcher = dispatcher;
+      REGISTERED_LITERALS.clear();
+      registerAll(dispatcher);
     });
   }
 
-  // Hàm tiện ích hỗ trợ định dạng tiền tệ đẹp mắt trong khung Chat cho người chơi
-  private static String formatMoney(long totalHao) {
-    long xu = totalHao / 1000;
-    long hao = totalHao % 1000;
-    if (xu > 0 && hao > 0) return String.format("%,d Xu %,d Hào", xu, hao);
-    if (xu > 0) return String.format("%,d Xu", xu);
-    return String.format("%,d Hào", hao);
+  public static void registerAll(CommandDispatcher<CommandSourceStack> dispatcher) {
+    registerBal(dispatcher);
+    registerPay(dispatcher);
+    registerAdmin(dispatcher);
+    registerShop(dispatcher);
+    registerAh(dispatcher);
   }
 
-  // Hàm kiểm tra và chuyển đổi chuỗi số thập phân sang Xu (trả về -1 nếu không hợp lệ)
-  private static double parseXuAmount(CommandContext<CommandSourceStack> context, String argName, double minXu) {
+  private static String resolveActorName(CommandSourceStack source) {
+    if (source == null) return "unknown";
+    if (source.getEntity() instanceof ServerPlayer player) {
+      return player.getScoreboardName();
+    }
+    return "CONSOLE";
+  }
+
+  /**
+   * Phân tích số Xu nhập từ lệnh sang Hào bằng BigDecimal để chặn tràn số long, NaN/Infinity và chuỗi mũ quá lớn.
+   * Trả về -1L nếu dữ liệu không hợp lệ (đã gửi thông báo lỗi cho người gửi lệnh).
+   */
+  private static long parseXuToHao(CommandContext<CommandSourceStack> context, String argName, long minHao) {
+    CommandSourceStack source = context.getSource();
     String raw = StringArgument.getString(context, argName);
+    if (raw == null || raw.isBlank() || raw.length() > MAX_INPUT_LENGTH) {
+      source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.invalid_number", "{input}", String.valueOf(raw))).withStyle(ChatFormatting.RED));
+      return -1L;
+    }
+
+    String trimmed = raw.trim();
+    String lower = trimmed.toLowerCase(Locale.ROOT);
+    if (lower.equals("nan") || lower.equals("infinity") || lower.equals("+infinity") || lower.equals("-infinity")) {
+      source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.nan_or_inf")).withStyle(ChatFormatting.RED));
+      return -1L;
+    }
+
     try {
-      double value = Double.parseDouble(raw);
-      if (Double.isNaN(value) || Double.isInfinite(value)) {
-        context.getSource().sendSystemMessage(Component.literal("Số tiền không hợp lệ!").withStyle(ChatFormatting.RED));
-        return -1;
+      BigDecimal scaled = new BigDecimal(trimmed).movePointRight(3);
+      if (scaled.compareTo(MAX_HAO_BD) > 0) {
+        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.nan_or_inf")).withStyle(ChatFormatting.RED));
+        return -1L;
       }
-      if (value < minXu) {
-        context.getSource().sendSystemMessage(Component.literal("Số tiền tối thiểu phải là " + minXu + " Xu!").withStyle(ChatFormatting.RED));
-        return -1;
+      if (scaled.compareTo(BigDecimal.valueOf(minHao)) < 0) {
+        String minStr = BigDecimal.valueOf(minHao).movePointLeft(3).stripTrailingZeros().toPlainString();
+        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.min_amount", "{min}", minStr)).withStyle(ChatFormatting.RED));
+        return -1L;
       }
-      return value;
+      if (scaled.signum() > 0 && scaled.compareTo(HALF_HAO_BD) < 0) {
+        return 0L;
+      }
+      return scaled.setScale(0, RoundingMode.HALF_UP).longValueExact();
     } catch (NumberFormatException e) {
-      context.getSource().sendSystemMessage(Component.literal("Số tiền '" + raw + "' không hợp lệ! Hãy nhập số (Ví dụ: 10 hoặc 1.5).").withStyle(ChatFormatting.RED));
-      return -1;
+      source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.invalid_number", "{input}", raw)).withStyle(ChatFormatting.RED));
+      return -1L;
+    } catch (ArithmeticException e) {
+      source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.nan_or_inf")).withStyle(ChatFormatting.RED));
+      return -1L;
     }
   }
 
   // 1. LỆNH XEM TIỀN (/bal)
   private static void registerBal(CommandDispatcher<CommandSourceStack> dispatcher) {
     for (String alias : KyoEconomyConfig.CMD_BAL) {
+      if (!REGISTERED_LITERALS.add(alias)) continue;
       dispatcher.register(Commands.literal(alias)
               .executes(context -> {
                 ServerPlayer player = context.getSource().getPlayerOrException();
                 KyoEconomyState state = KyoEconomyState.getServerState(context.getSource().getServer());
                 long totalHao = state.getBalance(player.getUUID());
 
-                player.sendSystemMessage(Component.literal("Số dư của bạn: ").withStyle(ChatFormatting.GRAY)
-                        .append(Component.literal(formatMoney(totalHao)).withStyle(ChatFormatting.GOLD)));
+                player.sendSystemMessage(Component.literal(KyoLang.tr(player, "cmd.bal.self")).withStyle(ChatFormatting.GRAY)
+                        .append(Component.literal(KyoLang.formatMoney(player, totalHao)).withStyle(ChatFormatting.GOLD)));
                 return 1;
               })
               .then(Commands.argument("target", EntityArgument.player())
                       .executes(context -> {
-                        ServerPlayer adminOrPlayer = context.getSource().getPlayerOrException();
+                        CommandSourceStack source = context.getSource();
                         ServerPlayer target = EntityArgument.getPlayer(context, "target");
-                        KyoEconomyState state = KyoEconomyState.getServerState(context.getSource().getServer());
+                        KyoEconomyState state = KyoEconomyState.getServerState(source.getServer());
                         long totalHao = state.getBalance(target.getUUID());
 
-                        adminOrPlayer.sendSystemMessage(Component.literal("Số dư của " + target.getScoreboardName() + ": ").withStyle(ChatFormatting.GRAY)
-                                .append(Component.literal(formatMoney(totalHao)).withStyle(ChatFormatting.GOLD)));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.bal.other", "{player}", target.getScoreboardName())).withStyle(ChatFormatting.GRAY)
+                                .append(Component.literal(KyoLang.formatMoney(source, totalHao)).withStyle(ChatFormatting.GOLD)));
                         return 1;
                       })
               )
@@ -93,9 +134,10 @@ public class KyoEconomyCommands {
     }
   }
 
-  // 2. LỆNH CHUYỂN TIỀN (/pay <player> <số_xu_thập_phân>)
+  // 2. LỆNH CHUYỂN TIỀN (/pay)
   private static void registerPay(CommandDispatcher<CommandSourceStack> dispatcher) {
     for (String alias : KyoEconomyConfig.CMD_PAY) {
+      if (!REGISTERED_LITERALS.add(alias)) continue;
       dispatcher.register(Commands.literal(alias)
               .then(Commands.argument("player", EntityArgument.player())
                       .then(Commands.argument("amount", StringArgument.word())
@@ -103,28 +145,57 @@ public class KyoEconomyCommands {
                                 ServerPlayer source = context.getSource().getPlayerOrException();
                                 ServerPlayer target = EntityArgument.getPlayer(context, "player");
 
-                                double amountInXu = parseXuAmount(context, "amount", 0.001);
-                                if (amountInXu < 0) return 0;
-
-                                long amountInHao = Math.round(amountInXu * 1000);
+                                long amountInHao = parseXuToHao(context, "amount", 1L);
+                                if (amountInHao < 0L) return 0;
 
                                 if (source.getUUID().equals(target.getUUID())) {
-                                  source.sendSystemMessage(Component.literal("Bạn không thể tự chuyển tiền cho chính mình!").withStyle(ChatFormatting.RED));
+                                  source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.self_pay")).withStyle(ChatFormatting.RED));
                                   return 0;
                                 }
 
                                 KyoEconomyState state = KyoEconomyState.getServerState(context.getSource().getServer());
-                                if (state.getBalance(source.getUUID()) >= amountInHao) {
-                                  state.removeBalance(source.getUUID(), amountInHao);
-                                  state.addBalance(target.getUUID(), amountInHao);
-
-                                  source.sendSystemMessage(Component.literal("Đã chuyển " + formatMoney(amountInHao) + " cho " + target.getScoreboardName()).withStyle(ChatFormatting.GREEN));
-                                  target.sendSystemMessage(Component.literal("Bạn đã nhận được " + formatMoney(amountInHao) + " từ " + source.getScoreboardName()).withStyle(ChatFormatting.GREEN));
-                                  return 1;
-                                } else {
-                                  source.sendSystemMessage(Component.literal("Bạn không có đủ số dư để thực hiện giao dịch này!").withStyle(ChatFormatting.RED));
+                                long senderBefore = Math.max(0L, state.getBalance(source.getUUID()));
+                                if (senderBefore < amountInHao) {
+                                  source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.not_enough_money")).withStyle(ChatFormatting.RED));
+                                  KyoEconomyAuditLog.logRejected("CMD_PAY", source.getUUID(), "to=" + target.getUUID() + " insufficient=" + amountInHao);
                                   return 0;
                                 }
+
+                                long receiverBefore = Math.max(0L, state.getBalance(target.getUUID()));
+                                if (Long.MAX_VALUE - receiverBefore < amountInHao) {
+                                  source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.nan_or_inf")).withStyle(ChatFormatting.RED));
+                                  KyoEconomyAuditLog.logRejected("CMD_PAY_OVERFLOW", target.getUUID(), "from=" + source.getUUID() + " amountHao=" + amountInHao);
+                                  return 0;
+                                }
+
+                                if (!state.removeBalance(source.getUUID(), amountInHao)) {
+                                  source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.not_enough_money")).withStyle(ChatFormatting.RED));
+                                  return 0;
+                                }
+
+                                state.addBalance(target.getUUID(), amountInHao);
+                                long senderAfter = state.getBalance(source.getUUID());
+                                long receiverAfter = state.getBalance(target.getUUID());
+
+                                KyoEconomyAuditLog.logTransfer(
+                                        "CMD_PAY",
+                                        source.getUUID(), source.getScoreboardName(), senderBefore, senderAfter,
+                                        target.getUUID(), target.getScoreboardName(), receiverBefore, receiverAfter,
+                                        amountInHao
+                                );
+
+                                source.sendSystemMessage(Component.literal(KyoLang.tr(
+                                        source, "cmd.pay.sent",
+                                        "{money}", KyoLang.formatMoney(source, amountInHao),
+                                        "{player}", target.getScoreboardName()
+                                )).withStyle(ChatFormatting.GREEN));
+
+                                target.sendSystemMessage(Component.literal(KyoLang.tr(
+                                        target, "cmd.pay.received",
+                                        "{money}", KyoLang.formatMoney(target, amountInHao),
+                                        "{player}", source.getScoreboardName()
+                                )).withStyle(ChatFormatting.GREEN));
+                                return 1;
                               })
                       )
               )
@@ -132,16 +203,48 @@ public class KyoEconomyCommands {
     }
   }
 
-  // 3. LỆNH ADMIN QUẢN LÝ TIỀN (/eco) - Chuẩn phân quyền Minecraft 26.4
+  // 3. LỆNH ADMIN QUẢN LÝ KINH TẾ & SHOP (/eco)
   private static void registerAdmin(CommandDispatcher<CommandSourceStack> dispatcher) {
     for (String alias : KyoEconomyConfig.CMD_ECO) {
+      if (!REGISTERED_LITERALS.add(alias)) continue;
       dispatcher.register(Commands.literal(alias)
               .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
+              .then(Commands.literal("config")
+                      .executes(context -> {
+                        ServerPlayer admin = context.getSource().getPlayerOrException();
+                        new KyoShopAdminGui(admin).open();
+                        return 1;
+                      })
+              )
+              .then(Commands.literal("help")
+                      .executes(context -> {
+                        CommandSourceStack source = context.getSource();
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.help.header")).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.help.bal", "{cmd}", KyoEconomyConfig.CMD_BAL.getFirst())).withStyle(ChatFormatting.YELLOW));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.help.pay", "{cmd}", KyoEconomyConfig.CMD_PAY.getFirst())).withStyle(ChatFormatting.YELLOW));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.help.shop", "{cmd}", KyoEconomyConfig.CMD_SHOP.getFirst())).withStyle(ChatFormatting.YELLOW));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.help.ah", "{cmd}", KyoEconomyConfig.CMD_AH.getFirst())).withStyle(ChatFormatting.YELLOW));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.help.admin", "{cmd}", alias)).withStyle(ChatFormatting.RED));
+                        return 1;
+                      })
+              )
               .then(Commands.literal("reload")
                       .executes(context -> {
+                        CommandSourceStack source = context.getSource();
+                        MinecraftServer server = source.getServer();
                         KyoEconomyConfig.loadConfig();
                         ShopConfigManager.loadShop();
-                        context.getSource().sendSystemMessage(Component.literal("✔ Đã tải lại thành công Cấu hình và Giá Shop KyoEconomy!").withStyle(ChatFormatting.GREEN));
+                        KyoLeaderboardManager.forceUpdate(server);
+
+                        if (activeDispatcher != null) {
+                          registerAll(activeDispatcher);
+                        }
+                        for (ServerPlayer online : server.getPlayerList().getPlayers()) {
+                          server.getCommands().sendCommands(online);
+                        }
+
+                        KyoEconomyAuditLog.logMarket("CMD_ECO_RELOAD", "by=" + resolveActorName(source));
+                        source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.eco.reload")).withStyle(ChatFormatting.GREEN));
                         return 1;
                       })
               )
@@ -149,18 +252,33 @@ public class KyoEconomyCommands {
                       .then(Commands.argument("players", EntityArgument.players())
                               .then(Commands.argument("amount", StringArgument.word())
                                       .executes(context -> {
-                                        double amountInXu = parseXuAmount(context, "amount", 0.001);
-                                        if (amountInXu < 0) return 0;
+                                        CommandSourceStack source = context.getSource();
+                                        long amountInHao = parseXuToHao(context, "amount", 1L);
+                                        if (amountInHao < 0L) return 0;
 
+                                        String actorName = resolveActorName(source);
                                         Collection<ServerPlayer> targets = EntityArgument.getPlayers(context, "players");
-                                        long amountInHao = Math.round(amountInXu * 1000);
+                                        KyoEconomyState state = KyoEconomyState.getServerState(source.getServer());
+                                        int affected = 0;
 
-                                        KyoEconomyState state = KyoEconomyState.getServerState(context.getSource().getServer());
                                         for (ServerPlayer target : targets) {
-                                          state.addBalance(target.getUUID(), amountInHao);
-                                          context.getSource().sendSystemMessage(Component.literal("Đã cộng " + formatMoney(amountInHao) + " cho " + target.getScoreboardName()).withStyle(ChatFormatting.GREEN));
+                                          long before = Math.max(0L, state.getBalance(target.getUUID()));
+                                          long safeAdd = (Long.MAX_VALUE - before < amountInHao) ? (Long.MAX_VALUE - before) : amountInHao;
+                                          if (safeAdd > 0L) {
+                                            state.addBalance(target.getUUID(), safeAdd);
+                                          }
+                                          long after = state.getBalance(target.getUUID());
+                                          String note = "by=" + actorName + (safeAdd < amountInHao ? " clamped_requested=" + amountInHao : "");
+                                          KyoEconomyAuditLog.logMoney("CMD_ECO_ADD", target.getUUID(), target.getScoreboardName(), safeAdd, before, after, note);
+
+                                          source.sendSystemMessage(Component.literal(KyoLang.tr(
+                                                  source, "cmd.eco.add",
+                                                  "{money}", KyoLang.formatMoney(source, safeAdd),
+                                                  "{player}", target.getScoreboardName()
+                                          )).withStyle(ChatFormatting.GREEN));
+                                          affected++;
                                         }
-                                        return targets.size();
+                                        return affected;
                                       })
                               )
                       )
@@ -169,18 +287,32 @@ public class KyoEconomyCommands {
                       .then(Commands.argument("players", EntityArgument.players())
                               .then(Commands.argument("amount", StringArgument.word())
                                       .executes(context -> {
-                                        double amountInXu = parseXuAmount(context, "amount", 0.001);
-                                        if (amountInXu < 0) return 0;
+                                        CommandSourceStack source = context.getSource();
+                                        long amountInHao = parseXuToHao(context, "amount", 1L);
+                                        if (amountInHao < 0L) return 0;
 
+                                        String actorName = resolveActorName(source);
                                         Collection<ServerPlayer> targets = EntityArgument.getPlayers(context, "players");
-                                        long amountInHao = Math.round(amountInXu * 1000);
+                                        KyoEconomyState state = KyoEconomyState.getServerState(source.getServer());
+                                        int affected = 0;
 
-                                        KyoEconomyState state = KyoEconomyState.getServerState(context.getSource().getServer());
                                         for (ServerPlayer target : targets) {
-                                          state.removeBalance(target.getUUID(), amountInHao);
-                                          context.getSource().sendSystemMessage(Component.literal("Đã trừ " + formatMoney(amountInHao) + " của " + target.getScoreboardName()).withStyle(ChatFormatting.RED));
+                                          long before = state.getBalance(target.getUUID());
+                                          if (state.removeBalance(target.getUUID(), amountInHao)) {
+                                            long after = state.getBalance(target.getUUID());
+                                            KyoEconomyAuditLog.logMoney("CMD_ECO_REMOVE", target.getUUID(), target.getScoreboardName(), -amountInHao, before, after, "by=" + actorName);
+                                            source.sendSystemMessage(Component.literal(KyoLang.tr(
+                                                    source, "cmd.eco.remove",
+                                                    "{money}", KyoLang.formatMoney(source, amountInHao),
+                                                    "{player}", target.getScoreboardName()
+                                            )).withStyle(ChatFormatting.RED));
+                                            affected++;
+                                          } else {
+                                            KyoEconomyAuditLog.logRejected("CMD_ECO_REMOVE", target.getUUID(), "by=" + actorName + " requested=" + amountInHao + " bal=" + before);
+                                            source.sendSystemMessage(Component.literal(KyoLang.tr(source, "cmd.error.not_enough_money")).withStyle(ChatFormatting.RED));
+                                          }
                                         }
-                                        return targets.size();
+                                        return affected;
                                       })
                               )
                       )
@@ -189,16 +321,25 @@ public class KyoEconomyCommands {
                       .then(Commands.argument("players", EntityArgument.players())
                               .then(Commands.argument("amount", StringArgument.word())
                                       .executes(context -> {
-                                        double amountInXu = parseXuAmount(context, "amount", 0.0);
-                                        if (amountInXu < 0) return 0;
+                                        CommandSourceStack source = context.getSource();
+                                        long amountInHao = parseXuToHao(context, "amount", 0L);
+                                        if (amountInHao < 0L) return 0;
 
+                                        String actorName = resolveActorName(source);
                                         Collection<ServerPlayer> targets = EntityArgument.getPlayers(context, "players");
-                                        long amountInHao = Math.round(amountInXu * 1000);
+                                        KyoEconomyState state = KyoEconomyState.getServerState(source.getServer());
 
-                                        KyoEconomyState state = KyoEconomyState.getServerState(context.getSource().getServer());
                                         for (ServerPlayer target : targets) {
+                                          long before = state.getBalance(target.getUUID());
                                           state.setBalance(target.getUUID(), amountInHao);
-                                          context.getSource().sendSystemMessage(Component.literal("Đã đặt số dư của " + target.getScoreboardName() + " thành " + formatMoney(amountInHao)).withStyle(ChatFormatting.GREEN));
+                                          long safeDelta = amountInHao - Math.max(0L, before);
+                                          KyoEconomyAuditLog.logMoney("CMD_ECO_SET", target.getUUID(), target.getScoreboardName(), safeDelta, before, amountInHao, "by=" + actorName);
+
+                                          source.sendSystemMessage(Component.literal(KyoLang.tr(
+                                                  source, "cmd.eco.set",
+                                                  "{player}", target.getScoreboardName(),
+                                                  "{money}", KyoLang.formatMoney(source, amountInHao)
+                                          )).withStyle(ChatFormatting.GREEN));
                                         }
                                         return targets.size();
                                       })
@@ -209,155 +350,36 @@ public class KyoEconomyCommands {
     }
   }
 
-  // 4. LỆNH SHOP
+  // 4. LỆNH CỬA HÀNG NGƯỜI CHƠI (/shop)
   private static void registerShop(CommandDispatcher<CommandSourceStack> dispatcher) {
     for (String alias : KyoEconomyConfig.CMD_SHOP) {
+      if (!REGISTERED_LITERALS.add(alias)) continue;
       dispatcher.register(Commands.literal(alias)
               .executes(context -> {
                 ServerPlayer player = context.getSource().getPlayerOrException();
-                KyoShopGui gui = new KyoShopGui(player);
-                gui.open();
+                new KyoShopGui(player).open();
                 return 1;
               })
-              .then(Commands.literal("additem")
-                      .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
-                      .then(Commands.argument("price", StringArgument.word())
-                              .executes(context -> {
-                                ServerPlayer admin = context.getSource().getPlayerOrException();
-                                ItemStack itemInHand = admin.getMainHandItem();
-
-                                if (itemInHand.isEmpty()) {
-                                  admin.sendSystemMessage(Component.literal("Bạn phải cầm một vật phẩm trên tay để thêm vào Shop!").withStyle(ChatFormatting.RED));
-                                  return 0;
-                                }
-
-                                double priceXu = parseXuAmount(context, "price", 0.01);
-                                if (priceXu < 0) return 0;
-
-                                String itemName = itemInHand.getHoverName().getString();
-                                boolean success = ShopConfigManager.addAndSaveItem(itemInHand.getItem(), itemName, 0, 0, priceXu, -1);
-
-                                if (success) {
-                                  admin.sendSystemMessage(Component.literal("Đã thêm [" + itemName + "] vào Shop với giá " + priceXu + " Xu!").withStyle(ChatFormatting.GREEN));
-                                } else {
-                                  admin.sendSystemMessage(Component.literal("Lỗi khi ghi vào file shop.json!").withStyle(ChatFormatting.RED));
-                                }
-                                return 1;
-                              })
-                      )
-              )
-              .then(Commands.literal("adddynamic")
-                      .requires(Commands.hasPermission(CommandPermissionLevels.LEVEL_GAMEMASTERS))
-                      .then(Commands.argument("minPrice", StringArgument.word())
-                              .then(Commands.argument("maxPrice", StringArgument.word())
-                                      .executes(context -> {
-                                        ServerPlayer admin = context.getSource().getPlayerOrException();
-                                        ItemStack itemInHand = admin.getMainHandItem();
-
-                                        if (itemInHand.isEmpty()) {
-                                          admin.sendSystemMessage(Component.literal("Bạn phải cầm một vật phẩm trên tay để thêm vào Shop!").withStyle(ChatFormatting.RED));
-                                          return 0;
-                                        }
-
-                                        double minXu = parseXuAmount(context, "minPrice", 0.001);
-                                        if (minXu < 0) return 0;
-
-                                        double maxXu = parseXuAmount(context, "maxPrice", 0.001);
-                                        if (maxXu < 0) return 0;
-
-                                        if (minXu > maxXu) {
-                                          admin.sendSystemMessage(Component.literal("Giá Min không thể lớn hơn giá Max!").withStyle(ChatFormatting.RED));
-                                          return 0;
-                                        }
-
-                                        String itemName = itemInHand.getHoverName().getString();
-                                        boolean success = ShopConfigManager.addAndSaveItem(itemInHand.getItem(), itemName, minXu, maxXu, 0, -1);
-
-                                        if (success) {
-                                          admin.sendSystemMessage(Component.literal("Đã thêm [" + itemName + "] vào Shop (Giá dao động: " + minXu + " - " + maxXu + " Xu)!").withStyle(ChatFormatting.GREEN));
-                                        } else {
-                                          admin.sendSystemMessage(Component.literal("Lỗi khi ghi vào file shop.json!").withStyle(ChatFormatting.RED));
-                                        }
-                                        return 1;
-                                      })
-                              )
-                      )
-              )
       );
     }
   }
 
-  // 5. LỆNH MỞ CHỢ ĐEN NGƯỜI CHƠI (/ah)
+  // 5. LỆNH CHỢ ĐEN NGƯỜI CHƠI (/ah [mail])
   private static void registerAh(CommandDispatcher<CommandSourceStack> dispatcher) {
     for (String alias : KyoEconomyConfig.CMD_AH) {
+      if (!REGISTERED_LITERALS.add(alias)) continue;
       dispatcher.register(Commands.literal(alias)
               .executes(context -> {
                 ServerPlayer player = context.getSource().getPlayerOrException();
                 new KyoMarketGui(player).open();
-
-                player.sendSystemMessage(Component.literal("[Mẹo] ").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD)
-                        .append(Component.literal("Cầm vật phẩm trên tay và gõ ").withStyle(ChatFormatting.GRAY))
-                        .append(Component.literal("/" + alias + " sell <giá_xu> ").withStyle(ChatFormatting.YELLOW))
-                        .append(Component.literal("để treo chợ (Hỗ trợ số lẻ ví dụ: 2.5 Xu)!").withStyle(ChatFormatting.GRAY)));
                 return 1;
               })
-              .then(Commands.literal("help")
+              .then(Commands.literal("mail")
                       .executes(context -> {
                         ServerPlayer player = context.getSource().getPlayerOrException();
-                        player.sendSystemMessage(Component.literal("=== HƯỚNG DẪN CHỢ ĐEN NGƯỜI CHƠI ===").withStyle(ChatFormatting.DARK_PURPLE, ChatFormatting.BOLD));
-                        player.sendSystemMessage(Component.literal("• /" + alias + " : ").withStyle(ChatFormatting.AQUA)
-                                .append(Component.literal("Mở giao diện chợ để mua đồ của người khác.").withStyle(ChatFormatting.WHITE)));
-                        player.sendSystemMessage(Component.literal("• /" + alias + " sell <giá_xu> : ").withStyle(ChatFormatting.AQUA)
-                                .append(Component.literal("Cầm đồ trên tay, treo bán theo giá Xu (Ví dụ: 10 hoặc 1.5).").withStyle(ChatFormatting.WHITE)));
-                        player.sendSystemMessage(Component.literal("• /" + alias + " help : ").withStyle(ChatFormatting.AQUA)
-                                .append(Component.literal("Xem menu hướng dẫn này.").withStyle(ChatFormatting.WHITE)));
-                        player.sendSystemMessage(Component.literal("====================================").withStyle(ChatFormatting.DARK_PURPLE));
+                        new KyoMarketGui(player, KyoMarketGui.ViewMode.MAILBOX).open();
                         return 1;
                       })
-              )
-              .then(Commands.literal("sell")
-                      .then(Commands.argument("price", StringArgument.word())
-                              .executes(context -> {
-                                ServerPlayer player = context.getSource().getPlayerOrException();
-
-                                double priceInXu = parseXuAmount(context, "price", 0.001);
-                                if (priceInXu < 0) return 0;
-
-                                long priceInHao = Math.round(priceInXu * 1000);
-
-                                ItemStack itemInHand = player.getMainHandItem();
-
-                                if (itemInHand.isEmpty()) {
-                                  player.sendSystemMessage(Component.literal("Bạn phải cầm một vật phẩm trên tay mới có thể đăng bán!").withStyle(ChatFormatting.RED));
-                                  return 0;
-                                }
-
-                                MarketItem listing = new MarketItem(
-                                        UUID.randomUUID(),
-                                        player.getUUID(),
-                                        player.getScoreboardName(),
-                                        itemInHand.copy(),
-                                        priceInHao
-                                );
-
-                                KyoMarketState marketState = KyoMarketState.getServerState(player.level().getServer());
-                                marketState.addListing(listing);
-
-                                itemInHand.shrink(itemInHand.getCount());
-
-                                player.sendSystemMessage(Component.literal("Đã treo chợ thành công với giá " + priceInXu + " Xu!").withStyle(ChatFormatting.GREEN));
-
-                                player.level().getServer().getPlayerList().broadcastSystemMessage(
-                                        Component.literal("").append(Component.literal("[Chợ Đen] ").withStyle(ChatFormatting.DARK_PURPLE, ChatFormatting.BOLD))
-                                                .append(Component.literal(player.getScoreboardName() + " vừa treo bán một mặt hàng mới giá " + priceInXu + " Xu! Gõ ").withStyle(ChatFormatting.LIGHT_PURPLE))
-                                                .append(Component.literal("/" + alias).withStyle(ChatFormatting.YELLOW))
-                                                .append(Component.literal(" để vào xem ngay.").withStyle(ChatFormatting.LIGHT_PURPLE)),
-                                        false
-                                );
-
-                                return 1;
-                              })
-                      )
               )
       );
     }

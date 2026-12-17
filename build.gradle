@@ -36,7 +36,7 @@ dependencies {
     implementation "eu.pb4:placeholder-api:3.3.0+26.4"
     include "eu.pb4:placeholder-api:3.3.0+26.4"
 
-    def polymerVersion = "0.19.0+26.4-rc-1" // Dùng phiên bản mới nhất từ tài liệu
+    def polymerVersion = "0.19.0+26.4-rc-1"
     implementation "eu.pb4:polymer-core:${polymerVersion}"
     include "eu.pb4:polymer-core:${polymerVersion}"
 
